@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "cmds.h"
+#include "promod_cfgs.h"
 
 namespace iw3
 {
@@ -120,6 +121,20 @@ bool Cmd_ExecFromFastFile_Hook(int localClientNum, int controllerIndex, const ch
         return Cmd_ExecFromFastFile_Detour.GetOriginal<decltype(Cmd_ExecFromFastFile)>()(localClientNum,
                                                                                          controllerIndex, filename);
     };
+
+    // Hardcoded ProMod rulesets: serve straight from the DLL, bypassing disk.
+    // default_systemlink/default_xboxlive/hardcore_settings/oldschool_settings
+    // MUST apply even when the loose-file read below fails under asset-load
+    // (image swap) IO pressure; otherwise the callOriginal() fallback execs the
+    // vanilla fastfile config and the match boots on stock CoD4 settings until a
+    // restart. See promod_cfgs.h.
+    const char *embedded = Promod_GetEmbeddedCfg(filename);
+    if (embedded)
+    {
+        Com_Printf(CON_CHANNEL_SYSTEM, "execing %s from dll:\\ (embedded)\n", filename);
+        Cbuf_ExecuteBuffer(localClientNum, controllerIndex, embedded);
+        return true;
+    }
 
     // Check if mod is active
     std::string modBasePath = Config::GetModBasePath();

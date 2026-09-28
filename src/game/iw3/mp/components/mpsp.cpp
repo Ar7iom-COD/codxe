@@ -6,6 +6,7 @@
 
 #include "pch.h"
 #include "mpsp.h"
+#include "image_loader.h"
 #include "unordered_map"
 
 namespace iw3
@@ -445,8 +446,8 @@ struct LocalizeEntry_
     const char *name;
 };
 
-static const char LOC_OLDSCHOOL_NEW[] = "Promod Live 2.11:";
-static const char LOC_HARDCORE_NEW[]  = "Practice:";
+static const char LOC_OLDSCHOOL_NEW[] = "Promod Live 2.76:";
+static const char LOC_HARDCORE_NEW[]  = "Practice Mode:";
 
 static void Localize_Override(XAssetEntry *entry)
 {
@@ -465,6 +466,33 @@ static void Localize_Override(XAssetEntry *entry)
         DbgPrint("LOC swap: key=%s old=[%s] new=[%s]\n", loc->name, loc->value, LOC_HARDCORE_NEW);
         loc->value = LOC_HARDCORE_NEW;
     }
+
+    // [xenon] TEAM MENU "Spectator" row -> "Shoutcaster". ONLY the singular menu
+    // value is swapped (per request); "Spectators" (scoreboard) and "Spectating"
+    // (follow-cam overlay) stay native. GSC has no reach here: g_TeamName_Spectator
+    // probe confirmed no such engine dvar, and the row is a baked localize entry.
+    // Matched by VALUE because the exact 360 key is unconfirmed; the near-miss log
+    // below prints every spectator-adjacent key/value for targeted follow-ups
+    // (e.g. if we later want the SPECTATING label blanked, its exact key shows up
+    // there and blanking it is a one-line swap to "").
+    if (strcmp(loc->value, "Spectator") == 0)
+    {
+        DbgPrint("LOC swap: key=%s old=[%s] new=[Shoutcaster]\n", loc->name, loc->value);
+        loc->value = "Shoutcaster";
+    }
+    // Scoreboard team header: exact key confirmed in xenia.log near-miss pass
+    // (CGAME_SPECTATORS = [Spectators]).
+    else if (strcmp(loc->name, "CGAME_SPECTATORS") == 0)
+    {
+        DbgPrint("LOC swap: key=%s old=[%s] new=[Shoutcasters]\n", loc->name, loc->value);
+        loc->value = "Shoutcasters";
+    }
+    else if (strstr(loc->value, "pectat") != nullptr)
+    {
+        // Log-only: shows the exact key/value of any spectator-adjacent string we
+        // did not swap (e.g. "Press [x] to spectate"), for targeted follow-up.
+        DbgPrint("LOC near-miss: key=%s value=[%s]\n", loc->name, loc->value);
+    }
 }
 
 Detour DB_LinkXAssetEntry_Detour;
@@ -476,6 +504,104 @@ XAssetEntry *DB_LinkXAssetEntry_Hook(XAssetEntry *newEntry, int allowOverride)
 
     if (newEntry->asset.type == ASSET_TYPE_LOCALIZE_ENTRY)
         Localize_Override(newEntry);
+
+    // [xenon] Load-time texture theming: replace any linking image that has a
+    // matching images/<name>.dds. Image_Replace_OnLink no-ops unless a disk DDS
+    // exists for that name, so this only touches themed images. At link time the
+    // swap is in place before the menu draws (no flash) and re-applies on every
+    // zone load, including returning from a match (no reset).
+    if (newEntry->asset.type == ASSET_TYPE_IMAGE)
+        Image_Replace_OnLink(newEntry->asset.header.image);
+
+    // [ProMod] Blank worldFlashEffect (WeaponDef + 0x168) so weapons produce no world
+    // muzzle flash / wall glow, matching PC ProMod (which ships these files with the
+    // field blank). Ghidra: the world-flash handle is precached into a per-client
+    // emitter buffer around weapon registration, so it must be nulled on the weaponDef
+    // BEFORE that -- a per-frame cg.cpp null is too late. viewFlash (0x164) is read
+    // live and stays on cg_no_muzzleflash.
+    //
+    // The guns are resident in the weapon pool from a fastfile that loads before codxe
+    // attaches, so they never re-link through this hook (xenia.log showed only the
+    // gametype-precached commons -- radar/frag/etc -- never a gun). So on every weapon
+    // link we BOTH null the asset being linked AND sweep the full ProMod set by name
+    // via DB_FindXAssetEntry; the first common's link fires well before
+    // CG_RegisterWeapons, catching every resident gun. Idempotent -- a weapon already
+    // at 0 is skipped, so each logs exactly once.
+    if (newEntry->asset.type == ASSET_TYPE_WEAPON)
+    {
+        // ProMod blanks BOTH muzzle-flash fields on every weapon file:
+        //   0x164 viewFlashEffect  -- first-person flash, played live by
+        //                             CG_AddViewModelWeapon. NOT gated by fx_enable;
+        //                             confirmed (PC test + binary) that no dvar removes
+        //                             it -- only blanking the weaponDef field does.
+        //   0x168 worldFlashEffect -- third-person flash.
+        // Nulled at load time on the resident guns because the per-frame
+        // cg_no_muzzleflash null does not reliably land on guns that are resident
+        // before codxe attaches. 0x164 is binary-confirmed; 0x168 is 0x164 + 4.
+        static const unsigned int kFlashOffsets[2] = { 0x164u, 0x168u };
+        static const char *const kFlashLabels[2] = { "view", "world" };
+
+        if (newEntry->asset.header.data != nullptr)
+        {
+            char *const promodLinkedDef = reinterpret_cast<char *>(newEntry->asset.header.data);
+            const char *const promodLinkedName = *reinterpret_cast<const char *const *>(promodLinkedDef);
+            for (int promodFi = 0; promodFi < 2; ++promodFi)
+            {
+                volatile unsigned int *const promodLinkedFx =
+                    reinterpret_cast<volatile unsigned int *>(promodLinkedDef + kFlashOffsets[promodFi]);
+                if (*promodLinkedFx != 0)
+                {
+                    DbgPrint("[ProMod] %sFlash null: '%s' (was 0x%08X)\n", kFlashLabels[promodFi],
+                             (promodLinkedName != nullptr) ? promodLinkedName : "?", *promodLinkedFx);
+                    *promodLinkedFx = 0;
+                }
+            }
+        }
+
+        // Sweep every resident weaponDef by index (BG_WEAPONDEFS_ARRAY), not by
+        // name. The old by-name DB_FindXAssetEntry sweep only ever caught the
+        // gametype commons (radar/frag) and never a gun, so the guns kept their
+        // flash. The index walk is the same one cg.cpp uses every frame and
+        // provably reaches every gun. Run here at link time it nulls the field
+        // BEFORE CG_RegisterWeapons, which the per-frame null could not.
+        // Idempotent: a def already at 0 is skipped, so each gun logs once.
+        {
+            const unsigned int promodWCount =
+                *reinterpret_cast<volatile unsigned int *>(0x85027498u); // BG_NUMWEAPONS
+            unsigned int *const promodWDefs =
+                reinterpret_cast<unsigned int *>(0x823B9F60u);           // weaponDef* array
+            for (unsigned int promodWi = 1; promodWi <= promodWCount; ++promodWi)
+            {
+                char *const promodWd = reinterpret_cast<char *>(promodWDefs[promodWi]);
+                if (promodWd == nullptr)
+                    continue;
+                const char *const promodWdName =
+                    *reinterpret_cast<const char *const *>(promodWd);
+                for (int promodFi = 0; promodFi < 2; ++promodFi)
+                {
+                    volatile unsigned int *const promodWf =
+                        reinterpret_cast<volatile unsigned int *>(promodWd + kFlashOffsets[promodFi]);
+                    const unsigned int promodOld = *promodWf;
+                    if (promodOld != 0)
+                    {
+                        DbgPrint("[ProMod] %sFlash null idx %u: '%s' (was 0x%08X)\n",
+                                 kFlashLabels[promodFi], promodWi,
+                                 (promodWdName != nullptr) ? promodWdName : "?", promodOld);
+                        *promodWf = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // [xenon] NOTE: the open SnD bomb-site case is NOT static map geometry. It is
+    // prop_suitcase_bomb attach()ed to the DEFUSER viewmodel tag_inhand by stock
+    // _gameobjects::attachUseModel, which fires because defuseObject.useWeapon was set.
+    // Fixed in GSC (_bot_utility.gsc bombPlantedFix: removed the defuse useWeapon).
+    // Confirmed TU4 GfxWorld offsets banked in case real static-model culling is needed:
+    //   gfxWorld = newEntry->asset.header.data (GFXWORLD link, ASSET_TYPE 0x11)
+    //   dpvs.smodelCount @ +0x2A8, dpvs.smodelDrawInsts @ +0x2FC
+    //   GfxStaticModelDrawInst stride 0x2C: cullDist@+0x00 origin@+0x04 model@+0x20
 
     if (mpsp::is_sp_map)
     {
@@ -527,6 +653,12 @@ int Com_sprintf_Hook(char *dest, unsigned int size, const char *fmt...)
 
     if (size > 0)
         dest[size - 1] = '\0';
+
+    // [xenon] Drive the early image pass from the hottest early hook: nulls /
+    // replaces boot-resident shell images (logo_cod2) on the earliest frames
+    // instead of waiting for the next image link or CG_RegisterGraphics.
+    // Single flag test once disarmed.
+    Image_EarlyBootPass();
 
     // Rewrites
 

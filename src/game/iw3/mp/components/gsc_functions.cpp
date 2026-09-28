@@ -271,6 +271,99 @@ void GScr_Float()
         Scr_ParamError(0, va("cannot cast %s to float", var_typename[varType]));
 }
 
+// ============================================================================
+// [xenon] System virtual keyboard (XShowKeyboardUI) exposed to GSC.
+//   showkeyboard( <title>, <default text> )   -- returns immediately
+// Result delivery: a worker thread waits on the async XAM call, sanitizes the
+// text, and hands it to the main thread via Cbuf ("set bw_kb_text ...;
+// set bw_kb_done 1"). GSC pre-creates both dvars with setdvar() and polls
+// bw_kb_done, so no Dvar_RegisterString is needed here (see the cg.cpp notes
+// about registering dvars from the DLL). Consumer: maps/mp/bots/_menu.gsc
+// bw_edit_team_name / bw_edit_team_name_wait (Shoutcaster > Teams).
+// ============================================================================
+struct KeyboardJob
+{
+    XOVERLAPPED overlapped;
+    wchar_t title[64];
+    wchar_t defText[64];
+    wchar_t result[64];
+};
+
+static DWORD WINAPI ShowKeyboardThread(LPVOID param)
+{
+    KeyboardJob *job = (KeyboardJob *)param;
+
+    DWORD ret = XShowKeyboardUI(0, VKBD_DEFAULT, job->defText, job->title, nullptr,
+                                job->result, 64, &job->overlapped);
+    if (ret == ERROR_IO_PENDING)
+    {
+        while (!XHasOverlappedIoCompleted(&job->overlapped))
+            Sleep(50);
+        ret = XGetOverlappedResult(&job->overlapped, nullptr, TRUE);
+    }
+
+    char ansi[64];
+    ansi[0] = '\0';
+    if (ret == ERROR_SUCCESS)
+    {
+        int n = (int)wcstombs(ansi, job->result, sizeof(ansi) - 1);
+        if (n < 0)
+            n = 0;
+        ansi[n] = '\0';
+        // Sanitize: these would break the Cbuf line below.
+        for (char *c = ansi; *c; ++c)
+            if (*c == '"' || *c == ';' || *c == '\n' || *c == '\r')
+                *c = ' ';
+    }
+
+    // Cross-thread Cbuf append: short, rare (once per keyboard close). If this
+    // ever proves racy, stage the string in a static and pump it from the
+    // console module's CL_Input detour instead.
+    char cmd[192];
+    sprintf(cmd, "set bw_kb_text \"%s\"\nset bw_kb_done 1\n", ansi);
+    Cbuf_AddText(0, cmd);
+
+    delete job;
+    return 0;
+}
+
+// GSC: iskeyboardavailable() -- 1 on hardware, 0 on Xenia. Xenia's
+// XamShowKeyboardUI opens a system-UI state that swallows all game input and
+// never completes (observed: permanent menu freeze, restart required), so GSC
+// routes to a preset picker there instead of calling showkeyboard().
+static void GScr_IsKeyboardAvailable()
+{
+    Scr_AddInt(xbox::IsXenia() ? 0 : 1);
+}
+
+static void GScr_ShowKeyboard()
+{
+    // Belt and braces: never fire the system keyboard on Xenia even if GSC
+    // calls us anyway -- deliver an empty result so any waiter completes.
+    if (xbox::IsXenia())
+    {
+        Cbuf_AddText(0, "set bw_kb_text \"\"\nset bw_kb_done 1\n");
+        return;
+    }
+
+    const char *title = "Enter text";
+    const char *def = "";
+    if (Scr_GetNumParam() >= 1)
+        title = Scr_GetString(0);
+    if (Scr_GetNumParam() >= 2)
+        def = Scr_GetString(1);
+
+    // Copy everything on the script thread; Scr_* is not safe off-thread.
+    KeyboardJob *job = new KeyboardJob;
+    memset(job, 0, sizeof(KeyboardJob));
+    mbstowcs(job->title, title, 63);
+    mbstowcs(job->defText, def, 63);
+
+    HANDLE h = CreateThread(nullptr, 0, ShowKeyboardThread, job, 0, nullptr);
+    if (h)
+        CloseHandle(h);
+}
+
 gsc_functions::gsc_functions()
 {
     Scr_AddFunction("exec", GScr_CbufAddText, 0);
@@ -282,6 +375,8 @@ gsc_functions::gsc_functions()
     Scr_AddFunction("fs_writeline", GScr_FS_WriteLine, 0);
     Scr_AddFunction("isarray", Scr_IsArray_f, false);
     Scr_AddFunction("float", GScr_Float, 0);
+    Scr_AddFunction("showkeyboard", GScr_ShowKeyboard, 0);
+    Scr_AddFunction("iskeyboardavailable", GScr_IsKeyboardAvailable, 0);
 
     Events::OnVMShutdown(CloseAllScriptFiles);
 }

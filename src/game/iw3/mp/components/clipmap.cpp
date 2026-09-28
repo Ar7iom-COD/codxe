@@ -108,8 +108,17 @@ void clipmap::HandleBrushCollisionChange()
 
 clipmap::clipmap()
 {
-    noclip_brushes = Dvar_RegisterString("noclip_brushes", "", DVAR_CODINFO,
-                                         "Space separated list of brushes to disable collision on.");
+    // Deferred to Com_InitDvars. Registering a STRING dvar from a module ctor
+    // (DLL_PROCESS_ATTACH) hangs the boot on Xenia: Dvar_RegisterString ->
+    // Dvar_CopyString (0x821D6F40) -> SL_GetString (0x8221F268), which enters a
+    // critical section the engine has not initialised yet. Bool/Int dvars never
+    // touch SL and are unaffected. Matches upstream codxe 77bd823.
+    Events::OnDvarInit(
+        []()
+        {
+            noclip_brushes = Dvar_RegisterString("noclip_brushes", "", DVAR_CODINFO,
+                                                 "Space separated list of brushes to disable collision on.");
+        });
 
     Events::OnCG_Init(SaveBrushContents);
     Events::OnCG_DrawActive(clipmap::HandleBrushCollisionChange);

@@ -340,6 +340,161 @@ void TAS_Cycle(int localClientNum)
     delete_pmove(pmove_predicted);
 }
 
+// --- DLL-native D-pad lean (no bind dependency) -------------------------------
+// The old path required D-pad left/right bound to +leanleft/+leanright; the 360
+// settings screens (brightness/sound/sensitivity) rewrite the profile config on
+// save and wipe custom binds, killing lean until rebound. This reads the RAW
+// controller D-pad via XInputGetState (same Xam layer the engine itself polls;
+// Xenia implements it - its keyboard mapping feeds exactly this state) and
+// drives the usercmd lean bits (0x40 LEANLEFT / 0x80 LEANRIGHT) directly.
+// No bind anywhere in the chain, so nothing resets.
+//   bw_lean_toggle 1 = tap-to-latch (tap on, tap off; ADS release auto-clears)
+//   bw_lean_toggle 0 = hold mode (lean while D-pad held), still bind-free
+// Lean LEFT = D-pad LEFT; lean RIGHT = D-pad UP (user layout). D-pad up's stock
+// nightvision ("X-ray") action is suppressed while up is held, since up is the
+// lean button. D-pad right/down are never read or written -- stock untouched.
+// Latches + previous-state snapshots are per-local-client statics (survive
+// map_restart, like the DLL dvars). Pad port = localClientNum; if hardware
+// later signs the pad into a different port, scan-ports is the fallback.
+dvar_s *bw_lean_toggle = nullptr;
+dvar_s *bw_lean_toggle_diag = nullptr;
+
+static bool           s_leanL[2];
+static bool           s_leanR[2];
+static unsigned short s_leanPrevPad[2];      // raw D-pad word, for press edges
+static int            s_leanPrevButtons[2];  // cmd buttons, for the ADS release edge
+
+
+// SnD bomb drop: D-pad DOWN increments the bw_dpad_down counter (published
+// int dvar). sd.gsc polls getdvarint("bw_dpad_down"); a change on a live
+// bomb carrier calls _gameobjects::setDropped(). Raw XInput, per local
+// client, edge-detected -- restores the behavior that regressed when the
+// counter was dropped from the DLL. (Host-scoped: the listen server reads
+// its own dvar; matches the prior working behavior.)
+dvar_s *bw_dpad_down = nullptr;
+static unsigned short s_dropPrevPad[2];
+
+// Ready-up immunity toggle: D-pad RIGHT increments bw_dpad_right (published
+// int dvar). _globallogic polls getdvarint("bw_dpad_right") during ready-up;
+// a change toggles that player's immunity. Raw XInput, per local client,
+// edge-detected -- D-pad-right ONLY, so it never collides with the +holdbreath
+// button (LS) the way the old bind-based approach did.
+dvar_s *bw_dpad_right = nullptr;
+static unsigned short s_immRPrevPad[2];
+
+static void ApplyBombDropCounter(int localClientNum)
+{
+    const int idx = localClientNum & 1;
+    unsigned short pad = 0;
+    XINPUT_STATE st;
+    if (XInputGetState(static_cast<DWORD>(localClientNum), &st) == ERROR_SUCCESS)
+        pad = st.Gamepad.wButtons;
+    const unsigned short prevPad = s_dropPrevPad[idx];
+    s_dropPrevPad[idx] = pad;
+    const bool pressDown = (pad & XINPUT_GAMEPAD_DPAD_DOWN) != 0 &&
+                           !(prevPad & XINPUT_GAMEPAD_DPAD_DOWN);
+    if (pressDown && bw_dpad_down != nullptr)
+        bw_dpad_down->current.integer++;
+}
+
+static void ApplyImmunityCounter(int localClientNum)
+{
+    const int idx = localClientNum & 1;
+    unsigned short pad = 0;
+    XINPUT_STATE st;
+    if (XInputGetState(static_cast<DWORD>(localClientNum), &st) == ERROR_SUCCESS)
+        pad = st.Gamepad.wButtons;
+    const unsigned short prevPad = s_immRPrevPad[idx];
+    s_immRPrevPad[idx] = pad;
+    const bool pressRight = (pad & XINPUT_GAMEPAD_DPAD_RIGHT) != 0 &&
+                            !(prevPad & XINPUT_GAMEPAD_DPAD_RIGHT);
+    if (pressRight && bw_dpad_right != nullptr)
+        bw_dpad_right->current.integer++;
+}
+
+static void ApplyLeanToggle(usercmd_s *cmd, int localClientNum)
+{
+    const int idx = localClientNum & 1;
+
+    // Raw controller D-pad, independent of the bind system.
+    unsigned short pad = 0;
+    XINPUT_STATE st;
+    if (XInputGetState(static_cast<DWORD>(localClientNum), &st) == ERROR_SUCCESS)
+        pad = st.Gamepad.wButtons;
+
+    const unsigned short prevPad = s_leanPrevPad[idx];
+    s_leanPrevPad[idx] = pad;
+
+    // Layout (user spec): lean LEFT = D-pad LEFT, lean RIGHT = D-pad UP.
+    const bool heldL  = (pad & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
+    const bool heldR  = (pad & XINPUT_GAMEPAD_DPAD_UP)   != 0;
+    const bool pressL = heldL && !(prevPad & XINPUT_GAMEPAD_DPAD_LEFT);
+    const bool pressR = heldR && !(prevPad & XINPUT_GAMEPAD_DPAD_UP);
+
+    // D-pad UP stock action is nightvision (KEY_MASK_NIGHTVISION 0x40000) --
+    // the "X-ray vision" sound. Up is our lean-right button now, so clear the
+    // NV bit while up is held; the stock action can never double-fire on it.
+    if (heldR)
+        cmd->buttons &= ~0x40000;
+
+    // ADS release edge, read from the game's own button state (correct source
+    // for game state; the pad is only the correct source for physical input).
+    const int raw  = cmd->buttons;
+    const int prev = s_leanPrevButtons[idx];
+    s_leanPrevButtons[idx] = raw;
+
+    const bool toggleMode = (bw_lean_toggle != nullptr) && bw_lean_toggle->current.enabled;
+
+    if (toggleMode)
+    {
+        // Auto-exit on ADS release: KEY_MASK_ADS_MODE (0x800) | KEY_MASK_ADS
+        // (0x80000); sv_bots treats ads as the OR of both. Edge = had any ADS
+        // bit last frame, has none now.
+        const int adsMask = 0x800 | 0x80000;
+        if (((prev & adsMask) != 0) && ((raw & adsMask) == 0))
+        {
+            if ((s_leanL[idx] || s_leanR[idx]) && bw_lean_toggle_diag != nullptr &&
+                bw_lean_toggle_diag->current.enabled)
+                DbgPrint("[LEAN] ADS released -> lean latch cleared\n");
+            s_leanL[idx] = false;
+            s_leanR[idx] = false;
+        }
+
+        if (pressL)
+        {
+            s_leanL[idx] = !s_leanL[idx];
+            if (s_leanL[idx])
+                s_leanR[idx] = false;           // cannot lean both ways at once
+        }
+        if (pressR)
+        {
+            s_leanR[idx] = !s_leanR[idx];
+            if (s_leanR[idx])
+                s_leanL[idx] = false;
+        }
+    }
+    else
+    {
+        // Hold mode: lean tracks the physical D-pad directly. Still bind-free.
+        s_leanL[idx] = heldL && !heldR;
+        s_leanR[idx] = heldR && !heldL;
+    }
+
+    // Drive the lean bits purely from our state; stale binds can never fight it.
+    if (s_leanL[idx])
+        cmd->buttons |= 0x40;
+    else
+        cmd->buttons &= ~0x40;
+    if (s_leanR[idx])
+        cmd->buttons |= 0x80;
+    else
+        cmd->buttons &= ~0x80;
+
+    if ((pressL || pressR) && bw_lean_toggle_diag != nullptr &&
+        bw_lean_toggle_diag->current.enabled)
+        DbgPrint("[LEAN] dpad press L=%d R=%d\n", s_leanL[idx] ? 1 : 0, s_leanR[idx] ? 1 : 0);
+}
+
 Detour CL_CreateNewCommands_Detour;
 
 void CL_CreateNewCommands_Hook(int localClientNum)
@@ -350,6 +505,15 @@ void CL_CreateNewCommands_Hook(int localClientNum)
 
         auto ca = &(*clients)[localClientNum];
         auto cmd = &ca->cmds[ca->cmdNumber & 0x7F];
+
+        // Toggle-lean: convert the lean hold into a latch before it is used/recorded.
+        ApplyLeanToggle(cmd, localClientNum);
+
+        // SnD bomb drop: bump bw_dpad_down on D-pad down (sd.gsc polls it).
+        ApplyBombDropCounter(localClientNum);
+
+        // Ready-up immunity: bump bw_dpad_right on D-pad right (_globallogic polls it).
+        ApplyImmunityCounter(localClientNum);
 
         if (is_recording)
         {
@@ -400,6 +564,17 @@ cj_tas::cj_tas()
     cj_tas_rpg_lookdown_yaw = Dvar_RegisterInt("cj_tas_rpg_lookdown_yaw", 0, -180, 180, 0, "RPG lookdown yaw angle");
     cj_tas_rpg_lookdown_pitch =
         Dvar_RegisterInt("cj_tas_rpg_lookdown_pitch", 70, -70, 70, 0, "RPG lookdown pitch angle");
+
+    bw_lean_toggle = Dvar_RegisterBool("bw_lean_toggle", true, 0,
+        "D-pad toggle lean: 0 = hold to lean (stock), 1 = press to latch lean on/off");
+    bw_lean_toggle_diag = Dvar_RegisterBool("bw_lean_toggle_diag", false, 0,
+        "Toggle-lean edge diagnostic (DbgPrints latched L/R state on each press)");
+
+    bw_dpad_down = Dvar_RegisterInt("bw_dpad_down", 0, 0, 1000000, 0,
+        "SnD bomb-drop counter: increments on each D-pad DOWN press (GSC polls it)");
+
+    bw_dpad_right = Dvar_RegisterInt("bw_dpad_right", 0, 0, 1000000, 0,
+        "Ready-up immunity counter: increments on each D-pad RIGHT press (GSC polls it)");
 
     Events::OnCG_DrawActive(
         []()

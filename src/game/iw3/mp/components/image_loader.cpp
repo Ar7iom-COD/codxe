@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "common/config.h"
 #include "image_loader.h"
+#include "g_scr_main.h"
+#include <unordered_set>   // v217: loose-override name cache
 
 // Forgive me for this dreadful code. It was hacked together until semi working and not touched since.
 // TODO: refactor and generalise for the other games.
@@ -205,6 +207,11 @@ UINT CalculateMipLevelSize(UINT width, UINT height, UINT mipLevel, GPUTEXTUREFOR
     // Calculate dimensions for the requested mip level
     UINT mipWidth = max(1, width >> mipLevel);
     UINT mipHeight = max(1, height >> mipLevel);
+
+    // Uncompressed A8R8G8B8: no 4x4 blocks, just w*h*4 bytes. Needed so the
+    // Image_Replace_2D mip loop can walk an ARGB replacement (e.g. logo_cod2).
+    if (format == GPUTEXTUREFORMAT_8_8_8_8)
+        return mipWidth * mipHeight * 4;
 
     // Calculate size based on format
     UINT blockSize;
@@ -790,6 +797,15 @@ void Image_Replace_2D(GfxImage *image, const DDSImage &ddsImage)
             address = mipAddress + mipLevelOffset;
         }
 
+        // Guard: some resident images have only the base level (no mip chain, mipAddress==0).
+        // Writing a sub-mip to a null target address freezes the GPU. Stop the mip loop
+        // instead of writing into null (the base level has already been replaced).
+        if (mipLevel > 0 && (mipAddress == 0 || address == 0))
+        {
+            DbgPrint("Image_Replace_2D: mip %d target is null (resident has no mip chain); stopping.\n", mipLevel);
+            break;
+        }
+
         DbgPrint("Image_Replace_2D: Writing mip level %d to address 0x%08X - levelSize=%u\n", mipLevel, address,
                  ddsMipLevelSize);
 
@@ -863,8 +879,40 @@ void Image_Replace_Cube(GfxImage *image, const DDSImage &ddsImage)
     }
 }
 
+// v217 PERF: the loose-file override probed the HOST disk for every image and
+// every highmip stream, even though the mod ships only a handful of overrides.
+// On Xenia each miss is a HostPathDevice::ResolvePath (host filesystem lookup)
+// -- thousands per session, continuous during play (the heat / frame-drop
+// cause). Scan each override folder ONCE into a set; skip the host I/O for any
+// asset not present. Mod folder is static per session, so scan-once is correct.
+static std::unordered_set<std::string> s_imgOverrideSet;
+static bool s_imgOverrideScanned = false;
+static std::unordered_set<std::string> s_highmipOverrideSet;
+static bool s_highmipOverrideScanned = false;
+
+static bool LooseOverrideExists(const char *subfolder, const std::string &assetName,
+                                std::unordered_set<std::string> &cache, bool &scanned)
+{
+    if (!scanned)
+    {
+        scanned = true;
+        std::vector<std::string> files =
+            filesystem::list_files_in_directory(Config::GetModBasePath() + "\\" + subfolder);
+        for (size_t i = 0; i < files.size(); ++i)
+        {
+            const std::string &f = files[i];
+            if (f.size() > 4 && f.substr(f.size() - 4) == ".dds")
+                cache.insert(f.substr(0, f.size() - 4));
+        }
+    }
+    return cache.find(assetName) != cache.end();
+}
+
 void Image_Replace(GfxImage *image)
 {
+    // v217: skip the host file_exists unless a loose override exists for this image.
+    if (!LooseOverrideExists("images", std::string(image->name), s_imgOverrideSet, s_imgOverrideScanned))
+        return;
     const std::string replacement_base_dir = Config::GetModBasePath() + "\\images";
     const std::string replacement_path = replacement_base_dir + "\\" + image->name + ".dds";
 
@@ -904,6 +952,13 @@ void Image_Replace(GfxImage *image)
         ddsFormat = GPUTEXTUREFORMAT_DXN;
         break;
     default:
+        // Uncompressed A8R8G8B8 carries no fourCC; identify it by the RGB flag + 32bpp.
+        // Lets us reskin ARGB UI textures (logo_cod2 wordmark) the DXT path can't touch.
+        if ((ddsImage.header.pixelFormat.flags & DDPF_RGB) && ddsImage.header.pixelFormat.rgbBitCount == 32)
+        {
+            ddsFormat = GPUTEXTUREFORMAT_8_8_8_8;
+            break;
+        }
         Com_PrintError(CON_CHANNEL_ERROR, "Image '%s' has an unsupported DDS format: 0x%X\n", image->name,
                        ddsImage.header.pixelFormat.fourCC);
         return;
@@ -930,6 +985,190 @@ void Image_Replace(GfxImage *image)
         Com_PrintError(CON_CHANNEL_ERROR, "Image '%s' is not a 2D or cube map!\n", image->name);
         return;
     }
+    DbgPrint("[codxe][imgrep] replaced '%s' %ux%u fmt=%d\n", image->name, image->width, image->height,
+             static_cast<int>(ddsFormat));
+}
+
+// Load-time entry point: called from the asset-link hook for each image as the
+// fastfile loads. Replaces the image from images/<name>.dds if one exists
+// (Image_Replace no-ops otherwise). Running here means the swap lands before
+// the menu ever draws (no vanilla flash) and re-applies on every zone load,
+// including returning from a match (no reset). Guards a null basemap in case
+// the texture header is not set up yet at link time.
+// Zero an image's texture memory -> fully transparent, format-agnostic. Works for
+// uncompressed ARGB32 (e.g. logo_cod2) that the DXT-only Image_Replace path cannot
+// touch: all-zero texels mean alpha 0 (and RGB 0), invisible under any blend. Tiling
+// and endian are irrelevant because zero is zero in every layout.
+static void Image_Null(GfxImage *image)
+{
+    UINT baseAddr = 0, baseSize = 0, mipAddr = 0, mipSize = 0;
+    XGGetTextureLayout(image->texture.basemap, &baseAddr, &baseSize, 0, 0, 0, &mipAddr, &mipSize, 0, 0, 0);
+    // Zero base + the ENTIRE packed mip tail -> every mip level goes transparent at
+    // once. This is why streamed/mipped logos (logo_infinityward_small#0, mips=9) must
+    // go through null, not replace: Image_Replace only rewrites the mips present in the
+    // replacement DDS (mip 0 for a 1-mip blank) and leaves the lower mips original, so
+    // the loadscreen -- which samples a lower mip -- still shows the logo. memset 0
+    // across baseSize+mipSize kills them all, format-agnostic (all-zero == alpha 0).
+    if (baseAddr != 0 && baseSize != 0)
+        memset(reinterpret_cast<void *>(baseAddr), 0x00, baseSize);
+    if (mipAddr != 0 && mipSize != 0)
+        memset(reinterpret_cast<void *>(mipAddr), 0x00, mipSize);
+    DbgPrint("[codxe][imgnull] '%s' zeroed baseAddr=0x%08X base=%u mipAddr=0x%08X mip=%u\n",
+             image->name, baseAddr, baseSize, mipAddr, mipSize);
+}
+
+// One-time by-name sweep for .null-marked images that are resident BEFORE codxe
+// attaches (like the guns in the weapon hook) and so never re-link through this
+// hook -- the per-link path below can't catch them. Scan images/*.null once, then
+// on each image link try DB_FindXAssetEntry for any name not yet zeroed and null it.
+// Removed once done (these load once and do not reload; images that DO re-link are
+// handled directly per-link, which also re-applies after a match).
+static void Image_Null_Sweep()
+{
+    static std::vector<std::string> s_pendingNull;
+    static bool s_scanned = false;
+    if (!s_scanned)
+    {
+        s_scanned = true;
+        std::vector<std::string> files = filesystem::list_files_in_directory(Config::GetModBasePath() + "\\images");
+        const std::string ext = ".null";
+        for (size_t i = 0; i < files.size(); ++i)
+            if (files[i].size() > ext.size() &&
+                files[i].compare(files[i].size() - ext.size(), ext.size(), ext) == 0)
+                s_pendingNull.push_back(files[i].substr(0, files[i].size() - ext.size()));
+    }
+    for (size_t i = 0; i < s_pendingNull.size();)
+    {
+        auto entry = DB_FindXAssetEntry(ASSET_TYPE_IMAGE, s_pendingNull[i].c_str());
+        GfxImage *img = (entry != nullptr) ? entry->entry.asset.header.image : nullptr;
+        if (img != nullptr && img->texture.basemap != nullptr)
+        {
+            Image_Null(img);
+            DbgPrint("[codxe][imgnull] swept '%s'\n", s_pendingNull[i].c_str());
+            s_pendingNull.erase(s_pendingNull.begin() + i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
+}
+
+void Image_Replace_OnLink(GfxImage *image)
+{
+    if (image != nullptr && image->texture.basemap != nullptr)
+    {
+        // "<name>.null" marker -> zero the texture (transparent). Format-agnostic, so
+        // it nulls ARGB32 logos (logo_cod2) the DXT Image_Replace path cannot handle.
+        const std::string nullMarker = Config::GetModBasePath() + "\\images\\" + image->name + ".null";
+        if (filesystem::file_exists(nullMarker))
+            Image_Null(image);
+        else
+            Image_Replace(image);
+    }
+    // Also catch .null images that loaded before codxe attached (never link here).
+    Image_Null_Sweep();
+}
+
+// ---------------------------------------------------------------------------
+// Early boot pass.
+//
+// Problem: ui.ff (logo_cod2 etc.) can be resident before codxe attaches, so
+// those images never pass through DB_LinkXAssetEntry_Hook, and the first
+// CG_RegisterGraphics fires seconds after the shell already drew them. The
+// stock logo is visible at loadup until then.
+//
+// Fix: mpsp's Com_sprintf_Hook (hottest early hook, fires from first boot
+// frames) drives this pass. It scans images/ once for *.null and *.dds work
+// items, then polls DB_FindXAssetEntry for each pending name and nulls or
+// replaces the image the moment it becomes resident -- before the shell can
+// draw it. Disarms itself when both lists drain, or when the first
+// CG_RegisterGraphics runs (from then on the CG pass + link hook own it).
+//
+// Threading: file-scope statics (XDK MSVC has no thread-safe magic statics),
+// Interlocked busy-flag against concurrent Com_sprintf callers, and a /16
+// call throttle to keep the hot path to one flag test. DB_FindXAssetEntry off
+// the render thread has precedent (highmip stream hook).
+// ---------------------------------------------------------------------------
+static bool s_earlyDone = false;
+static bool s_earlyScanned = false;
+static unsigned int s_earlyCalls = 0;
+static volatile long s_earlyBusy = 0;
+static std::vector<std::string> s_earlyPendingNull;
+static std::vector<std::string> s_earlyPendingDds;
+
+void Image_EarlyBootPass()
+{
+    if (s_earlyDone)
+        return;
+    if ((++s_earlyCalls & 15) != 0) // throttle: run every 16th call
+        return;
+    if (InterlockedCompareExchange(&s_earlyBusy, 1, 0) != 0)
+        return;
+
+    if (!s_earlyScanned)
+    {
+        s_earlyScanned = true;
+        const std::string base = Config::GetModBasePath();
+        if (base.empty())
+        {
+            // No active mod -> nothing to theme, disarm for good.
+            s_earlyDone = true;
+            s_earlyBusy = 0;
+            return;
+        }
+        std::vector<std::string> files = filesystem::list_files_in_directory(base + "\\images");
+        for (size_t i = 0; i < files.size(); ++i)
+        {
+            const std::string &f = files[i];
+            if (f.size() > 5 && f.compare(f.size() - 5, 5, ".null") == 0)
+                s_earlyPendingNull.push_back(f.substr(0, f.size() - 5));
+            else if (f.size() > 4 && f.compare(f.size() - 4, 4, ".dds") == 0)
+                s_earlyPendingDds.push_back(f.substr(0, f.size() - 4));
+        }
+        DbgPrint("[codxe][imgearly] armed: %u null, %u dds pending\n",
+                 (unsigned int)s_earlyPendingNull.size(), (unsigned int)s_earlyPendingDds.size());
+    }
+
+    for (size_t i = 0; i < s_earlyPendingNull.size();)
+    {
+        auto entry = DB_FindXAssetEntry(ASSET_TYPE_IMAGE, s_earlyPendingNull[i].c_str());
+        GfxImage *img = (entry != nullptr) ? entry->entry.asset.header.image : nullptr;
+        if (img != nullptr && img->texture.basemap != nullptr)
+        {
+            Image_Null(img);
+            DbgPrint("[codxe][imgearly] nulled '%s'\n", s_earlyPendingNull[i].c_str());
+            s_earlyPendingNull.erase(s_earlyPendingNull.begin() + i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
+
+    for (size_t i = 0; i < s_earlyPendingDds.size();)
+    {
+        auto entry = DB_FindXAssetEntry(ASSET_TYPE_IMAGE, s_earlyPendingDds[i].c_str());
+        GfxImage *img = (entry != nullptr) ? entry->entry.asset.header.image : nullptr;
+        if (img != nullptr && img->texture.basemap != nullptr)
+        {
+            Image_Replace(img);
+            DbgPrint("[codxe][imgearly] replaced '%s'\n", s_earlyPendingDds[i].c_str());
+            s_earlyPendingDds.erase(s_earlyPendingDds.begin() + i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
+
+    if (s_earlyPendingNull.empty() && s_earlyPendingDds.empty())
+    {
+        s_earlyDone = true;
+        DbgPrint("[codxe][imgearly] done, disarmed\n");
+    }
+
+    s_earlyBusy = 0;
 }
 
 void Load_images()
@@ -944,17 +1183,439 @@ void Load_images()
     }
 }
 
+// True once the shell background image is loaded. Used to fire the front-end
+// replace on the earliest frame the menu images exist, so the menu never
+// renders one vanilla frame before the swap.
+bool Frontend_images_resident()
+{
+    return DB_FindXAssetEntry(ASSET_TYPE_IMAGE, "bg_back") != nullptr;
+}
+
+// Diagnostic: dump every resident image's spec (name/dims/format/miptype/mips)
+// to a text file. Metadata is always present even when pixels are null (the
+// reason imagedump produces nothing on 360), so this works on the shell too.
+// Written from the shell hook so we can read exact specs without a console.
+void Write_image_manifest()
+{
+    const int MAX_IMAGES = 4096;
+    static XAssetHeader assets[MAX_IMAGES];
+    const auto count = DB_GetAllXAssetOfType_FastFile(ASSET_TYPE_IMAGE, assets, MAX_IMAGES);
+
+    std::string path = Config::GetModBasePath();
+    path += "\\image_manifest.txt";
+
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    const bool fileOk = out.is_open();
+    DbgPrint("[codxe][imglist] BEGIN count=%d file=%d path=%s\n", count, (int)fileOk, path.c_str());
+    if (fileOk)
+        out << "name\twidth\theight\tformat\tmaptype\tmiplevels\n";
+    for (int i = 0; i < count; i++)
+    {
+        GfxImage *image = assets[i].image;
+        if (!image || !image->name)
+            continue;
+        const char *fmt = "UNKNOWN";
+        int mips = 0;
+        if (image->texture.basemap)
+        {
+            switch (image->texture.basemap->Format.DataFormat)
+            {
+            case GPUTEXTUREFORMAT_DXT1: fmt = "DXT1"; break;
+            case GPUTEXTUREFORMAT_DXT2_3: fmt = "DXT2_3"; break;
+            case GPUTEXTUREFORMAT_DXT4_5: fmt = "DXT4_5"; break;
+            case GPUTEXTUREFORMAT_DXN: fmt = "DXN"; break;
+            case GPUTEXTUREFORMAT_8: fmt = "8"; break;
+            case GPUTEXTUREFORMAT_8_8: fmt = "8_8"; break;
+            case GPUTEXTUREFORMAT_8_8_8_8: fmt = "8_8_8_8"; break;
+            default: fmt = "OTHER"; break;
+            }
+            mips = image->texture.basemap->GetLevelCount();
+        }
+        else
+        {
+            fmt = "NOBASE";
+        }
+        if (fileOk)
+            out << image->name << "\t" << image->width << "\t" << image->height << "\t"
+                << fmt << "\t" << (int)image->mapType << "\t" << mips << "\n";
+
+        // Log EVERY image (name/dims/format) so we can locate the real main-menu
+        // wordmark asset (it is not logo_cod2). Terse to keep each line short.
+        DbgPrint("[codxe][imglist] %s %dx%d %s mips=%d\n",
+                 image->name, image->width, image->height, fmt, mips);
+    }
+    DbgPrint("[codxe][imglist] END\n");
+    if (fileOk)
+        out.close();
+}
+
 Detour CG_RegisterGraphics_Detour;
+
+// [ProMod] Firing-glow kill. worldFlashEffect = weaponDef+0x168 (the pointer
+// right after viewFlash 0x164, right before the shell-eject block the engine
+// reads at 0x16C/0x170/0x174 -- confirmed via the shell fn 822ED970). viewFlash
+// (0x164) is read live by the viewmodel renderer, but worldFlash appears to be
+// consumed at weapon registration, exactly like PC where only blanking the
+// field in the FILE before registration removes the glow.
+//
+// This Detour runs per map and reaches every resident gun in place (same as
+// Load_images). The first attempt blanked only BEFORE the original and logged
+// nothing -- the weapon count at 0x85027498 is still 0 that early (weapons are
+// not registered into bg_weaponDefs yet). So we now blank BOTH pre and post and
+// log the count at each, to pin where the array fills: the "post" pass runs
+// after registration (count valid) and holds the field at 0 for the whole map.
+static void BlankWorldFlash(const char *when)
+{
+    unsigned int count = *reinterpret_cast<volatile unsigned int *>(0x85027498u);
+    DbgPrint("[ProMod] BlankWorldFlash(%s): weaponCount=%u\n", when, count);
+    if (count > 2047u)
+        count = 2047u;
+    unsigned int *const defs = reinterpret_cast<unsigned int *>(0x823B9F60u);
+    unsigned int logged = 0u;
+    for (unsigned int i = 1u; i <= count; ++i)
+    {
+        const unsigned int wd = defs[i];
+        if (wd == 0u)
+            continue;
+        const char *nm = *reinterpret_cast<const char *const volatile *>(wd);
+        // 0x164 viewFlashEffect -- the first-person firing glow. PC proved that
+        // blanking THIS field (at registration, before the renderer caches it)
+        // removes the glow; the per-frame cg.cpp null landed too late, and the
+        // mpsp DB_LinkXAssetEntry sweep never reaches the guns. Null it here.
+        volatile unsigned int *vf = reinterpret_cast<volatile unsigned int *>(wd + 0x164u);
+        if (*vf != 0u && logged < 8u)
+        {
+            DbgPrint("[ProMod] viewFlash 0x164 blank (%s): '%s' (was 0x%08X)\n", when, nm ? nm : "?", *vf);
+            ++logged;
+        }
+        *vf = 0u;
+        // 0x168 worldFlashEffect -- third-person flash (unchanged behaviour).
+        volatile unsigned int *wf = reinterpret_cast<volatile unsigned int *>(wd + 0x168u);
+        if (*wf != 0u && logged < 8u)
+        {
+            DbgPrint("[ProMod] worldFlash 0x168 blank (%s): '%s' (was 0x%08X)\n", when, nm ? nm : "?", *wf);
+            ++logged;
+        }
+        *wf = 0u;
+    }
+}
+// ---------------------------------------------------------------------------
+// [ProMod] CoD2 SD announcer: retarget the 12 stock 1mc announcer aliases
+// (RU/AB/UK/US x bomb_planted / bomb_defused / hq_destroyed) to loose XMA
+// files in the active mod's sound\ folder. GSC already plays these aliases
+// (playPlantSound / playDefuseSound / playDestroySound in _globallogic).
+//
+// Engine evidence (tu4_default_mp.xex, Ghidra):
+// - snd_alias_list_t = { const char *name; alias *head; int count },
+//   sizeof(alias) = 0x5C, alias+0x10 = SoundFile*   (fn 0x821D5BB8, 0x821BC718)
+// - SoundFile = { u8 type; u8 exists; pad[2]; StreamFileName at +4 }
+//   (0x821BC718 reads exists at +1, copies stream name from +4 via 0x821CC0F8)
+// - StreamFileName (asset side, loose) = { u32 packfileIndex; const char *dir;
+//   const char *name }. packfileIndex 0 (or -1) = loose; runtime path is
+//   sprintf("%s\%s", dir, name) then open sprintf("%s\%s.xma", base, that)
+//   (fns 0x821CC0F8, 0x821CC498; fmts 0x8207b744 "%s\%s.xma", 0x8207b73c).
+// - Loose file must be RIFF/WAVE with fmt (XMA1 tag 0x165, mono), seek, data
+//   and the IW-custom IWXI chunk, first u32 = total samples
+//   (RIFF walker 0x821BD3F0 requires all five; IWXI parser 0x821BD640).
+// ---------------------------------------------------------------------------
+namespace SndHijack
+{
+struct XSndFileStream // SoundFile with loose stream target, xenon layout
+{
+    unsigned char type;   // 1 = loaded, 2 = streamed
+    unsigned char exists; // checked at play time (0x821BC718)
+    unsigned char pad[2];
+    unsigned int packfileIndex; // 0 = loose file relative to game root
+    const char *dir;            // "%s\%s" -> dir\name
+    const char *name;           // no extension, engine appends .xma
+};
+
+struct XSndAliasList
+{
+    const char *aliasName;
+    unsigned char *head; // alias array, stride 0x5C, SoundFile* at +0x10
+    int count;
+};
+
+// dir passed to the engine, relative to the game root device. Built once from
+// the active mod path ("game:\_codxe\mods\<mod>" -> "_codxe\mods\<mod>\sound").
+static char s_soundDir[128];
+// Alias -> loose file mapping (see table below for the carrier rationale).
+struct AliasTarget
+{
+    const char *alias;
+    const char *file;
+    // Some aliases are LOADED sounds (type 1, PCM held in memory) rather than
+    // streamed (type 2). The loose-file swap only works on streamed sounds, so
+    // for these we flip the SoundFile to streamed and point it at our file.
+    // Only set this where the log reported "type=1, skipped".
+    bool forceStream;
+};
+
+static const AliasTarget s_aliases[] = {
+    // bomb_planted/bomb_defused streams are loaded in SD (the gametype uses
+    // them), so all four prefixes play. Factions are locked marines(US)/
+    // opfor(AB), so leaderDialog only ever emits the US_ and AB_ prefixes.
+    // RU_ (ussr) and UK_ (sas) are dead prefixes -> RU_1mc_bomb_planted is a
+    // loaded-but-unused carrier for destroyed.xma. (bomb_taken was resident but
+    // its stream is NOT loaded in SD -- Sabotage-only -- so it played silent.)
+    // Plant family is left ENTIRELY on planted.xma -- plant can never play the
+    // destroyed line. The carrier lives in the DEFUSE family on the dead RU
+    // (ussr) prefix: bomb_defused's stream is loaded from round 1 (SD uses it),
+    // RU is never emitted by leaderDialog under the locked marines/opfor
+    // factions, and playDefuseSound excludes RU. Defuse and destroy are also
+    // mutually exclusive per round, so there is no path for defuse to play it.
+    {"US_1mc_bomb_planted", "planted", false},
+    {"AB_1mc_bomb_planted", "planted", false},
+    {"UK_1mc_bomb_planted", "planted", false},
+    {"RU_1mc_bomb_planted", "planted", false},
+    // US_1mc_bomb_defused defaults to defused.xma, but it is RUNTIME-retargeted
+    // by bw_snd_retarget() (below): defuse points it at defused.xma, the bomb
+    // explosion points it at destroyed.xma. Same alias, so it stays loaded (SD
+    // plays it every game); defuse and destroy never collide in a round.
+    {"US_1mc_bomb_defused", "defused", false},
+    {"AB_1mc_bomb_defused", "defused", false},
+    {"UK_1mc_bomb_defused", "defused", false},
+    {"RU_1mc_bomb_defused", "defused", false},
+    // Round-end announcer voices -> destroyed.xma. Must be swapped at map load
+    // (here), NOT at runtime: retargeting a sound whose stream is already set
+    // up produces silence, while a map-load swap streams correctly. The native
+    // announcer in _globallogic endGame plays these at round end, so both the
+    // win and loss lines say "objective destroyed".
+    {"US_1mc_encourage_win", "destroyed", false},
+    {"AB_1mc_encourage_win", "destroyed", false},
+    {"US_1mc_encourage_lost", "destroyed", false},
+    {"AB_1mc_encourage_lost", "destroyed", false},
+    // Bomb plant/defuse ACTION sounds (the mechanical beeps played while
+    // planting/defusing) -- distinct from the 1mc announcer voices above.
+    // sd.gsc plays these via playSoundOnPlayers("mp_bomb_plant"/"mp_bomb_defuse").
+    // NOTE: these only swap if the alias is a STREAMED sound (type 2). If the
+    // log reports "type=N, skipped" they are loaded (in-memory) sounds and the
+    // loose-file hijack cannot replace them.
+    // DISABLED (forceStream=false -> skipped, SoundFile left untouched).
+    // These are LOADED sounds (type 1). Flipping them to streamed applied fine
+    // at map load but FROZE the game the moment the sound played -- loaded and
+    // streamed SoundFiles are not interchangeable, so overwriting the loaded
+    // pointer with a file path corrupts playback. Replacing these needs the
+    // in-memory PCM overwritten instead, not the loose-file path.
+    {"MP_bomb_plant", "MP_plant", false},
+    {"MP_bomb_defuse", "MP_defuse", false},
+};
+
+// Build s_soundDir ("<mod-rel>\\sound") once. Returns false if no active mod.
+static bool EnsureSoundDir()
+{
+    if (s_soundDir[0] != '\0')
+        return true;
+    const std::string base = Config::GetModBasePath();
+    if (base.empty())
+        return false;
+    // Strip the device prefix ("game:\") -- the engine prepends the game root.
+    size_t start = base.find(":\\");
+    start = (start == std::string::npos) ? 0 : start + 2;
+    std::string dir = base.substr(start) + "\\sound";
+    if (dir.size() >= sizeof(s_soundDir))
+        return false;
+    memcpy(s_soundDir, dir.c_str(), dir.size() + 1);
+    DbgPrint("[codxe][sndrep] sound dir: '%s'\n", s_soundDir);
+    return true;
+}
+
+// Remember each SoundFile's factory stream target the first time we touch it,
+// so "restore" can put it back (used to make the round-end voices play
+// destroyed.xma only on a destroy round, then revert for normal round ends).
+struct SavedStream
+{
+    XSndFileStream *sf;
+    unsigned int packfileIndex;
+    const char *dir;
+    const char *name;
+    unsigned char exists;
+};
+static SavedStream s_saved[128];
+static int s_savedCount = 0;
+
+static SavedStream *FindSaved(XSndFileStream *sf)
+{
+    for (int i = 0; i < s_savedCount; ++i)
+        if (s_saved[i].sf == sf)
+            return &s_saved[i];
+    return nullptr;
+}
+
+// Point one alias's streamed SoundFile(s) at "<sound>\<file>.xma", OR, when
+// `file` == "restore", put them back to their factory stream. `file` must be a
+// persistent string (the engine reads it later when streaming); callers pass a
+// string literal. On first touch of a SoundFile we snapshot its original fields.
+static void RetargetOne(const char *aliasName, const char *file)
+{
+    if (!EnsureSoundDir())
+        return;
+    auto entry = DB_FindXAssetEntry(ASSET_TYPE_SOUND, aliasName);
+    if (entry == nullptr)
+    {
+        DbgPrint("[codxe][sndrep] alias '%s' not resident\n", aliasName);
+        return;
+    }
+    XSndAliasList *list = reinterpret_cast<XSndAliasList *>(entry->entry.asset.header.image);
+    if (list == nullptr || list->head == nullptr)
+        return;
+    const bool restore = (strcmp(file, "restore") == 0);
+    const bool nullify = (strcmp(file, "null") == 0);
+    for (int a = 0; a < list->count; ++a)
+    {
+        XSndFileStream *sf = *reinterpret_cast<XSndFileStream **>(list->head + a * 0x5C + 0x10);
+        if (sf == nullptr || sf->type != 2)
+            continue;
+
+        SavedStream *sv = FindSaved(sf);
+        if (sv == nullptr && s_savedCount < 128)
+        {
+            sv = &s_saved[s_savedCount++];
+            sv->sf = sf;
+            sv->packfileIndex = sf->packfileIndex;
+            sv->dir = sf->dir;
+            sv->name = sf->name;
+            sv->exists = sf->exists;
+        }
+
+        if (nullify)
+        {
+            // Mark the stream absent -> the play path skips it (no sound, no
+            // stream fetch, so no hitch). Used to mute the round-end voices on
+            // non-destroy round ends.
+            sf->exists = 0;
+        }
+        else if (restore)
+        {
+            if (sv != nullptr)
+            {
+                sf->packfileIndex = sv->packfileIndex;
+                sf->dir = sv->dir;
+                sf->name = sv->name;
+                sf->exists = sv->exists;
+            }
+        }
+        else
+        {
+            sf->packfileIndex = 0;
+            sf->dir = s_soundDir;
+            sf->name = file;
+            sf->exists = 1;
+        }
+    }
+}
+
+static void Apply()
+{
+    if (!EnsureSoundDir())
+        return;
+
+    for (size_t i = 0; i < sizeof(s_aliases) / sizeof(s_aliases[0]); ++i)
+    {
+        const char *aliasName = s_aliases[i].alias;
+        auto entry = DB_FindXAssetEntry(ASSET_TYPE_SOUND, aliasName);
+        if (entry == nullptr)
+        {
+            DbgPrint("[codxe][sndrep] alias '%s' not resident\n", aliasName);
+            continue;
+        }
+        // XAssetHeader has no snd member in our structs; the header is a
+        // pointer union, so reinterpret through the image slot.
+        XSndAliasList *list = reinterpret_cast<XSndAliasList *>(entry->entry.asset.header.image);
+        if (list == nullptr || list->head == nullptr)
+            continue;
+
+        for (int a = 0; a < list->count; ++a)
+        {
+            XSndFileStream *sf = *reinterpret_cast<XSndFileStream **>(list->head + a * 0x5C + 0x10);
+            if (sf == nullptr)
+                continue;
+            if (sf->type != 2) // only streamed sounds carry a StreamFileName
+            {
+                if (!s_aliases[i].forceStream)
+                {
+                    DbgPrint("[codxe][sndrep] '%s'[%d] type=%d, skipped\n", aliasName, a, (int)sf->type);
+                    continue;
+                }
+                // Loaded sound: convert to streamed so the loose-file path is
+                // used. The stream fields below overwrite the loaded-sound
+                // pointer in the same union.
+                DbgPrint("[codxe][sndrep] '%s'[%d] type=%d -> forcing streamed\n", aliasName, a, (int)sf->type);
+                sf->type = 2;
+            }
+            if (sf->name != nullptr && sf->dir == s_soundDir)
+                continue; // already ours (idempotent across map loads)
+
+            sf->packfileIndex = 0;
+            sf->dir = s_soundDir;
+            sf->name = s_aliases[i].file;
+            sf->exists = 1;
+            DbgPrint("[codxe][sndrep] '%s'[%d] -> %s\\%s.xma\n", aliasName, a, s_soundDir, sf->name);
+        }
+    }
+}
+} // namespace SndHijack
+
+// GSC: bw_snd_retarget(<aliasName>, <file>)
+// Runtime-point a streamed announcer alias at one of our loose XMAs. `file` is
+// mapped to a persistent literal (the engine reads the name later when it
+// streams). Used to switch US_1mc_bomb_defused between defused.xma (on defuse)
+// and destroyed.xma (on bomb explosion) -- the two never happen in one round,
+// and the alias stays loaded because SD plays it every game.
+static void GScr_bw_snd_retarget()
+{
+    if (Scr_GetNumParam() != 2)
+    {
+        Scr_Error("Usage: bw_snd_retarget(<alias>, <file>)");
+        return;
+    }
+    const char *alias = Scr_GetString(0);
+    const char *file = Scr_GetString(1);
+    const char *lit = nullptr;
+    if (strcmp(file, "planted") == 0)
+        lit = "planted";
+    else if (strcmp(file, "defused") == 0)
+        lit = "defused";
+    else if (strcmp(file, "destroyed") == 0)
+        lit = "destroyed";
+    else if (strcmp(file, "restore") == 0)
+        lit = "restore";
+    else if (strcmp(file, "null") == 0)
+        lit = "null";
+    else
+    {
+        Scr_Error("bw_snd_retarget: file must be planted|defused|destroyed|restore|null");
+        return;
+    }
+    SndHijack::RetargetOne(alias, lit);
+    DbgPrint("[codxe][sndrep] runtime retarget '%s' -> %s.xma\n", alias, lit);
+}
+
 
 void CG_RegisterGraphics_Hook(int localClientNum, const char *mapname)
 {
+    BlankWorldFlash("pre");
     CG_RegisterGraphics_Detour.GetOriginal<decltype(CG_RegisterGraphics)>()(localClientNum, mapname);
+
+    // First CG registration: the bulk pass below + the link hook own image
+    // theming from here on. Disarm the early boot pass (its remaining pending
+    // names are map images that were never going to be resident on the shell).
+    s_earlyDone = true;
+    BlankWorldFlash("post");
     Load_images();
+    SndHijack::Apply();
 }
 
 bool R_StreamLoadHighMipReplacement(const char *filename, unsigned int bytesToRead, unsigned __int8 *outData)
 {
     std::string asset_name = extract_filename(filename);
+    // v217: skip host I/O + DB lookup unless a loose highmip override exists.
+    if (!LooseOverrideExists("highmip", asset_name, s_highmipOverrideSet, s_highmipOverrideScanned))
+        return false;
+    const bool diagLogo = asset_name.find("logo") != std::string::npos;
+    if (diagLogo)
+        DbgPrint("[codxe][himip] stream req '%s' bytesToRead=%u\n", asset_name.c_str(), bytesToRead);
     auto asset = DB_FindXAssetEntry(ASSET_TYPE_IMAGE, asset_name.c_str());
 
     if (!asset)
@@ -974,6 +1635,10 @@ bool R_StreamLoadHighMipReplacement(const char *filename, unsigned int bytesToRe
 
     std::streamsize file_size = file.tellg();
     file.seekg(0, std::ios::beg);
+    if (diagLogo)
+        DbgPrint("[codxe][himip] '%s' FOUND file=%d data=%d bytesToRead=%u match=%d\n",
+                 asset_name.c_str(), (int)file_size, (int)(file_size - 0x80), bytesToRead,
+                 (int)((file_size - 0x80) == (std::streamsize)bytesToRead));
 
     if (file_size - 0x80 != bytesToRead) // 0x80 is the size of the DDS header
     {
@@ -1038,6 +1703,10 @@ image_loader::image_loader()
 
     cmd_function_s *imagedump_VAR = new cmd_function_s;
     Cmd_AddCommandInternal("imagedump", Cmd_imagedump, imagedump_VAR);
+
+    // GSC hook: runtime alias -> loose XMA retarget (defuse/destroy share one
+    // loaded alias, US_1mc_bomb_defused, switched per event).
+    Scr_AddFunction("bw_snd_retarget", GScr_bw_snd_retarget, 0);
 }
 
 image_loader::~image_loader()

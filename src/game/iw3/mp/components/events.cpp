@@ -69,6 +69,32 @@ void Events::OnVMShutdown(const std::function<void()> &callback)
 
 Detour Events::Scr_ShutdownSystem_Detour;
 
+std::vector<std::function<void()>> Events::dvarinit_callbacks;
+
+void Events::Com_InitDvars_Hook()
+{
+    // Let the game initialise its dvar subsystem (and the string list that
+    // Dvar_RegisterString depends on) first, then register the plugin's dvars.
+    Com_InitDvars_Detour.GetOriginal<Com_InitDvars_t>()();
+
+    DbgPrint("[codxe][Events] Com_InitDvars: running %d deferred dvar block(s)\n",
+             (int)dvarinit_callbacks.size());
+
+    for (auto it = dvarinit_callbacks.begin(); it != dvarinit_callbacks.end(); ++it)
+    {
+        (*it)();
+    }
+
+    dvarinit_callbacks.clear();
+}
+
+void Events::OnDvarInit(const std::function<void()> &callback)
+{
+    dvarinit_callbacks.emplace_back(callback);
+}
+
+Detour Events::Com_InitDvars_Detour;
+
 Events::Events()
 {
     CG_DrawActive_Detour = Detour(CG_DrawActive, CG_DrawActive_Hook);
@@ -79,6 +105,9 @@ Events::Events()
 
     Scr_ShutdownSystem_Detour = Detour(Scr_ShutdownSystem, Scr_ShutdownSystem_Hook);
     Scr_ShutdownSystem_Detour.Install();
+
+    Com_InitDvars_Detour = Detour(Com_InitDvars, Com_InitDvars_Hook);
+    Com_InitDvars_Detour.Install();
 }
 
 Events::~Events()
@@ -86,10 +115,12 @@ Events::~Events()
     CG_DrawActive_Detour.Remove();
     CG_Init_Detour.Remove();
     Scr_ShutdownSystem_Detour.Remove();
+    Com_InitDvars_Detour.Remove();
 
     cg_drawactive_callbacks.clear();
     cg_init_callbacks.clear();
     vmshutdown_callbacks.clear();
+    dvarinit_callbacks.clear();
 }
 
 } // namespace mp

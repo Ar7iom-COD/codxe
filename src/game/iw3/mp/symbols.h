@@ -135,6 +135,8 @@ static auto I_strnicmp = reinterpret_cast<int (*)(const char *s0, const char *s1
 
 static auto Load_MapEntsPtr = reinterpret_cast<void (*)()>(0x822A9648);
 
+static auto Menus_FindByName =
+    reinterpret_cast<void *(*)(void *dc, const char *name)>(0x821DE230);
 static auto Menus_OpenByName = reinterpret_cast<void (*)(UiContext *dc, const char *menuName)>(0x821E5B38);
 
 static auto PM_FoliageSounds = reinterpret_cast<void (*)(pmove_t *pm)>(0x82335E90);
@@ -257,6 +259,42 @@ static auto CL_SetStance = reinterpret_cast<void (*)(int localClientNum, int sta
 
 typedef void (*CG_Init_t)(int localClientNum, int serverMessageNum, int serverCommandSequence, int clientNum);
 static CG_Init_t CG_Init = reinterpret_cast<CG_Init_t>(0x8230DEA0);
+
+// Com_InitDvars: the engine's dvar-subsystem init, called during Com_Init.
+// Address from upstream codxe (michaeloliverx/codxe, commit 77bd823 "refactor:
+// better init system"). Plugin dvars must be registered from a hook on this and
+// NOT from a module constructor: on Xenia the plugin attaches at
+// DLL_PROCESS_ATTACH, before the engine's string list (SL) is live, and
+// Dvar_RegisterString -> Dvar_CopyString (0x821D6F40) -> SL_GetString (0x8221F268)
+// takes a critical section that is not initialised yet, which hangs the boot.
+typedef void (*Com_InitDvars_t)();
+static Com_InitDvars_t Com_InitDvars = reinterpret_cast<Com_InitDvars_t>(0x82236990);
+
+// ---- console (ported from upstream codxe 4582f6a / fbb9e9f) ----
+typedef void (*CL_CharEvent_t)(int localClientNum, int key);
+static CL_CharEvent_t CL_CharEvent = reinterpret_cast<CL_CharEvent_t>(0x822D77F8);
+
+typedef void (*Field_AdjustScroll_t)(const ScreenPlacement *scrPlace, field_t *edit);
+static Field_AdjustScroll_t Field_AdjustScroll = reinterpret_cast<Field_AdjustScroll_t>(0x822D6E70);
+
+typedef void (*CL_Input_t)(int localClientNum);
+static CL_Input_t CL_Input = reinterpret_cast<CL_Input_t>(0x822DCBC8);
+
+typedef void (*Con_Close_t)(int localClientNum);
+static Con_Close_t Con_Close = reinterpret_cast<Con_Close_t>(0x822DFC38);
+
+typedef int (*Con_CancelAutoComplete_t)();
+static Con_CancelAutoComplete_t Con_CancelAutoComplete = reinterpret_cast<Con_CancelAutoComplete_t>(0x822DF3B0);
+
+typedef unsigned int (*Sys_Milliseconds_t)();
+static Sys_Milliseconds_t Sys_Milliseconds = reinterpret_cast<Sys_Milliseconds_t>(0x821A3C70);
+
+static auto con = reinterpret_cast<Console *>(0x82407590);
+static auto g_consoleField = reinterpret_cast<field_t *>(0x8242AA18);
+static auto g_console_field_width = reinterpret_cast<int *>(0x823A52F4);
+static auto g_console_char_height = reinterpret_cast<float *>(0x823A52F8);
+static auto historyEditLines = reinterpret_cast<field_t *>(0x8242DFD8);
+static ScreenPlacement &scrPlaceFull = *reinterpret_cast<ScreenPlacement *>(0x8246F420);
 
 static auto Hunk_AllocateTempMemoryHighInternal = reinterpret_cast<void *(*)(int size)>(0x821D7328);
 static auto Scr_AddSourceBuffer =
