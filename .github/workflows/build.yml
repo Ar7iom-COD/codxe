@@ -56,15 +56,18 @@ jobs:
           Dismount-DiskImage -ImagePath "$env:GITHUB_WORKSPACE\vs2010_ultimate.iso"
         shell: pwsh
 
-      - name: Download Xbox 360 SDK (from private GitHub mirror)
+      - name: Download Xbox 360 SDK (Google Drive)
         env:
-          GH_TOKEN: ${{ secrets.SDK_REPO_PAT }}
+          FILE_ID: ${{ secrets.GDRIVE_XBOX360_SDK_FILE_ID }}
         run: |
-          gh release download v1 `
-            --repo Ar7iom-COD/codxe-build-deps `
-            --pattern "xbox360_sdk.zip" `
-            --output xbox360_sdk.zip
-          Expand-Archive -Path xbox360_sdk.zip -DestinationPath .
+          if ([string]::IsNullOrWhiteSpace($env:FILE_ID)) {
+            throw "GDRIVE_XBOX360_SDK_FILE_ID is not configured"
+          }
+          gdown "https://drive.google.com/uc?id=$env:FILE_ID" --output xbox360_sdk.zip
+          if (-not (Test-Path -LiteralPath "xbox360_sdk.zip")) {
+            throw "Xbox 360 SDK archive was not downloaded"
+          }
+          Expand-Archive -LiteralPath xbox360_sdk.zip -DestinationPath .
         shell: pwsh
 
       - name: Install Xbox 360 SDK
