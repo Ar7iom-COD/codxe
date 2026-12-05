@@ -57,6 +57,7 @@
       <PreprocessorDefinitions Condition="'$(Configuration)'=='Release'">NDEBUG;_XBOX</PreprocessorDefinitions>
     </ClCompile>
     <Link>
+      <AdditionalDependencies>xnet.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation Condition="'$(Configuration)'=='Debug'">true</GenerateDebugInformation>
       <ProgramDatabaseFile Condition="'$(Configuration)'=='Debug'">$(OutDir)$(ProjectName).pdb</ProgramDatabaseFile>
       <OptimizeReferences Condition="'$(Configuration)'=='Release'">true</OptimizeReferences>
@@ -102,6 +103,7 @@
       <ClCompile Include="src\game\iw3\mp\components\mpsp.cpp" />
       <ClCompile Include="src\game\iw3\mp\components\scr_parser.cpp" />
       <ClCompile Include="src\game\iw3\mp\components\sv_bots.cpp" />
+      <ClCompile Include="src\game\iw3\mp\components\crossplay.cpp" />
       <ClCompile Include="src\game\iw3\mp\main.cpp" />
 
       <ClCompile Include="src\game\iw3\sp\components\scr_parser.cpp" />
