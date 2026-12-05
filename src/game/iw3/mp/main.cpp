@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "components/cg.h"
+#include "components/crossplay.h"
 #include "components/cj_tas.h"
 #include "components/clipmap.h"
 #include "components/cmds.h"
@@ -311,6 +312,8 @@ IW3_MP_Plugin::IW3_MP_Plugin()
     RegisterModule(new mpsp());
     RegisterModule(new scr_parser());
     RegisterModule(new sv_bots());
+
+    crossplay::Init(); // B.1 crossplay http ping
 
     UI_Refresh_Detour = Detour(UI_Refresh, UI_Refresh_Hook);
     UI_Refresh_Detour.Install();
